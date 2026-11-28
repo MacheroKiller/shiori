@@ -1,3 +1,11 @@
+//! Persistence and change detection for releases.
+//!
+//! [`ReleaseRepository::sync_many`] is the core of the synchronization: for
+//! each incoming release it assigns a season, compares it with the stored
+//! version, writes the differences to `release_history`, upserts the row in
+//! `releases` and enqueues a notification event — all inside one
+//! transaction (transactional outbox pattern).
+
 use sqlx::PgPool;
 
 use crate::{
@@ -14,22 +22,41 @@ use crate::{
 
 use chrono::NaiveDate;
 
+/// A release row as stored in the database, joined with its season.
+///
+/// Column types follow PostgreSQL (`BIGINT` → `i64`, `INTEGER` → `i32`).
 #[derive(Debug, sqlx::FromRow)]
 pub struct StoredRelease {
+    /// `releases.id`.
     pub id: i64,
+    /// Stored title.
     pub title: String,
+    /// Stored synopsis.
     pub description: Option<String>,
+    /// Stored genres (`TEXT[]`).
     pub genres: Vec<String>,
+    /// Stored image URL.
     pub image_url: Option<String>,
+    /// Stored complete release date.
     pub release_date: Option<NaiveDate>,
+    /// Stored provider status.
     pub status: String,
+    /// Stored episode count.
     pub episodes: Option<i32>,
+    /// Stored episode duration in minutes.
     pub duration: Option<i32>,
+    /// `releases.season_id`.
     pub season_id: Option<i64>,
+    /// `seasons.name` from the join (`Winter`, `Spring`, ...).
     pub season_name: Option<String>,
+    /// `seasons.year` from the join.
     pub season_year: Option<i32>,
 }
 
+/// Repository for the `releases` and `release_history` tables.
+///
+/// Uses [`SeasonRepository`] and [`NotificationRepository`] so that seasons
+/// and notifications are written in the same transaction as the release.
 pub struct ReleaseRepository {
     pool: PgPool,
     season_repository: SeasonRepository,
@@ -37,6 +64,7 @@ pub struct ReleaseRepository {
 }
 
 impl ReleaseRepository {
+    /// Creates the repository.
     pub fn new(
         pool: PgPool,
         season_repository: SeasonRepository,
@@ -49,6 +77,17 @@ impl ReleaseRepository {
         }
     }
 
+    /// Compares a stored release with the incoming version and returns one
+    /// [`ReleaseChange`] per differing field.
+    ///
+    /// Compared fields: `title`, `description`, `genres`, `image_url`,
+    /// `release_date`, `status`, `episodes`, `duration` and `season`.
+    ///
+    /// - `release_date`: only a complete incoming date counts; an incomplete
+    ///   date is treated as `None`.
+    /// - `season`: compared as `"<Name> <Year>"`. When `season` is `None`
+    ///   (incoming date incomplete) the stored season is kept, so no change
+    ///   is reported.
     pub fn detect_changes(
         stored: &StoredRelease,
         incoming: &Release,
@@ -162,6 +201,24 @@ impl ReleaseRepository {
         changes
     }
 
+    /// Persists a batch of releases in a single transaction.
+    ///
+    /// For each release:
+    /// 1. Looks up the stored row by `(external_id, source)` and locks it
+    ///    (`FOR UPDATE OF r`).
+    /// 2. If the release date is complete, gets or creates its [`Season`];
+    ///    otherwise keeps the previously stored season.
+    /// 3. **Existing release:** detects changes, inserts them into
+    ///    `release_history`, updates the row, and enqueues a
+    ///    `ReleaseUpdated` event if anything changed.
+    /// 4. **New release:** inserts the row and enqueues a `NewRelease` event.
+    ///
+    /// The transaction is committed only after the whole batch succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Any database or serialization error rolls back the entire batch
+    /// (the transaction is dropped without commit).
     pub async fn sync_many(
         &self,
         releases: Vec<Release>,
@@ -356,6 +413,10 @@ FOR UPDATE OF r
 
         Ok(sync_result)
     }
+    /// Looks up a release by provider ID and source name (e.g. `"AniList"`),
+    /// without locking.
+    ///
+    /// Not used by the application yet.
     pub async fn find_by_external_id(
         &self,
         external_id: i64,

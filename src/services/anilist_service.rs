@@ -1,3 +1,5 @@
+//! AniList implementation of [`ReleaseProvider`].
+
 use async_trait::async_trait;
 
 use crate::{
@@ -12,15 +14,31 @@ use crate::{
     provider::release_provider::ReleaseProvider,
 };
 
+/// Fetches upcoming anime from AniList and maps them to [`Release`].
 pub struct AniListService {
     anilist_client: AniListClient,
 }
 
 impl AniListService {
+    /// Creates the service.
     pub fn new(anilist_client: AniListClient) -> Self {
         Self { anilist_client }
     }
 
+    /// Returns every not-yet-released anime that has a complete start date.
+    ///
+    /// Behaviour:
+    /// - Walks all pages of [`UPCOMING_ANIME`] (50 items per page) until
+    ///   `hasNextPage` is `false`. Pages are requested back to back, with no
+    ///   delay between them.
+    /// - Discards entries whose start date lacks year, month or day.
+    /// - Title: English, then romaji, then `"No title registered!"`.
+    /// - Image: banner, then extra-large cover, then large cover.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`AniListError`] encountered; releases collected from
+    /// previous pages are discarded.
     pub async fn get_upcoming_anime(&self) -> Result<Vec<Release>, AniListError> {
         let mut anime_list: Vec<Media> = Vec::new();
         let mut current_page = 1;
@@ -115,6 +133,8 @@ impl AniListService {
     }
 }
 
+/// Exposes [`AniListService::get_upcoming_anime`] through the generic
+/// provider interface.
 #[async_trait]
 impl ReleaseProvider for AniListService {
     async fn fetch_releases(

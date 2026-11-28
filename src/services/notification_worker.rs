@@ -1,3 +1,23 @@
+//! Worker that drains the notification queue.
+//!
+//! Each run:
+//! 1. Returns notifications stuck in `Processing` for more than 5 minutes to
+//!    `Pending` (e.g. after a crash or restart).
+//! 2. Claims up to 10 due `Pending` notifications (`FOR UPDATE SKIP LOCKED`,
+//!    so several workers could run safely).
+//! 3. Sends them one by one and records the outcome.
+//!
+//! Retry policy:
+//!
+//! | Error                                   | Action                          |
+//! |-----------------------------------------|---------------------------------|
+//! | Telegram 429 (rate limit)               | Retry after `retry_after` s (default 30). |
+//! | Transport error (`TelegramError::Http`) | Retry after 60 s.               |
+//! | HTTP status >= 500                      | Retry after 60 s.               |
+//! | Anything else (400, 403, invalid body)  | Mark as `Failed` (no retry).    |
+//!
+//! There is no maximum number of retries.
+
 use crate::clients::telegram_client::TelegramError;
 use crate::models::notification::Notification;
 use crate::models::release_event::ReleaseEvent;
@@ -6,12 +26,14 @@ use crate::repositories::notification_repository::{
 };
 use crate::services::telegram_service::TelegramService;
 
+/// Delivers queued notifications through [`TelegramService`].
 pub struct TelegramWorker {
     notification_repository: NotificationRepository,
     telegram_service: TelegramService,
 }
 
 impl TelegramWorker {
+    /// Creates the worker.
     pub fn new(
         notification_repository: NotificationRepository,
         telegram_service: TelegramService,
@@ -22,6 +44,15 @@ impl TelegramWorker {
         }
     }
 
+    /// Runs one recovery-claim-deliver cycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelegramWorkerError`] on a database or payload
+    /// deserialization error. The cycle stops at that notification; the rest
+    /// of the claimed batch stays in `Processing` until it is recovered.
+    /// Telegram errors are not returned: they are recorded on the
+    /// notification.
     pub async fn process_pending(&self) -> Result<(), TelegramWorkerError> {
         // Recover notifications abandoned by previous workers
         self.notification_repository.recover_abandoned(5).await?;
@@ -37,6 +68,8 @@ impl TelegramWorker {
         Ok(())
     }
 
+    /// Delivers a single notification and updates its state according to the
+    /// retry policy described in the module documentation.
     async fn process_notification(
         &self,
         notification: Notification,
@@ -97,10 +130,14 @@ impl TelegramWorker {
     }
 }
 
+/// Errors that abort a worker cycle.
 #[derive(Debug)]
 pub enum TelegramWorkerError {
+    /// Database error while reading or updating the queue.
     Repository(NotificationRepositoryError),
+    /// The stored payload is not a valid `ReleaseEvent`.
     Serialization(serde_json::Error),
+    /// A claimed notification has no ID (should never happen).
     MissingNotificationId,
 }
 

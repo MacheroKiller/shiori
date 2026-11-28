@@ -1,3 +1,18 @@
+//! Typed application configuration.
+//!
+//! Configuration is read from environment variables. During local development
+//! a `.env` file in the working directory is loaded first (via `dotenvy`);
+//! variables already set in the environment take precedence over the file.
+//!
+//! | Variable                       | Required | Description                                   |
+//! |--------------------------------|----------|-----------------------------------------------|
+//! | `DATABASE_URL`                 | yes      | PostgreSQL connection URL.                    |
+//! | `TELEGRAM_BOT_TOKEN`           | yes      | Bot token issued by @BotFather.               |
+//! | `TELEGRAM_CHAT_ID`             | yes      | Destination chat (group) ID.                  |
+//! | `TELEGRAM_ANIMELIST_THREAD_ID` | yes\*    | Forum topic ID for AniList notifications.     |
+//!
+//! \* Optional for [`Config::load`], but required by `bootstrap::run`.
+
 /// Application configuration.
 pub struct Config {
     /// PostgreSQL connection URL.
@@ -17,21 +32,39 @@ pub struct TelegramConfig {
 }
 
 /// Telegram notification topics.
+///
+/// Each field is the `message_thread_id` of a forum topic inside the
+/// destination chat. `None` means the topic is not configured.
 pub struct TelegramTopics {
     /// AniList notification topic ID.
     pub animelist: Option<u64>,
     /// TMDB notification topic ID.
+    ///
+    /// Reserved for the planned TMDB provider; always `None` for now.
     pub tmdb: Option<u64>,
 }
 
+/// Errors produced while loading configuration.
 #[derive(Debug)]
 pub enum ConfigError {
+    /// A required environment variable is not set. Contains the variable name.
     MissingVariable(String),
+    /// A variable is set but cannot be parsed. Contains the variable name.
     InvalidValue(String),
 }
 
 impl Config {
     /// Loads application configuration from environment variables.
+    ///
+    /// Loads `.env` if it exists (silently ignored otherwise), then reads the
+    /// required variables.
+    ///
+    /// # Errors
+    ///
+    /// - [`ConfigError::MissingVariable`] if `DATABASE_URL`,
+    ///   `TELEGRAM_BOT_TOKEN` or `TELEGRAM_CHAT_ID` is missing.
+    /// - [`ConfigError::InvalidValue`] if `TELEGRAM_ANIMELIST_THREAD_ID` is
+    ///   set but is not a valid `u64`.
     pub fn load() -> Result<Self, ConfigError> {
         dotenvy::dotenv().ok();
 
@@ -61,6 +94,8 @@ impl Config {
         })
     }
 
+    /// Reads a required variable, mapping its absence to
+    /// [`ConfigError::MissingVariable`].
     fn get_data(key: &str) -> Result<String, ConfigError> {
         dotenvy::var(key).map_err(|_| ConfigError::MissingVariable(key.to_string()))
     }

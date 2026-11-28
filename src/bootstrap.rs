@@ -1,3 +1,10 @@
+//! Application startup and dependency injection.
+//!
+//! This module is the composition root of Shiori: it is the only place where
+//! concrete types are instantiated and connected to each other. Every other
+//! module receives its dependencies through constructors, which keeps them
+//! decoupled and testable.
+
 use std::sync::Arc;
 
 use crate::{
@@ -17,6 +24,27 @@ use crate::{
     },
 };
 
+/// Builds the full dependency graph and runs the application.
+///
+/// Steps:
+/// 1. Load [`Config`] from the environment (and `.env` if present).
+/// 2. Require `TELEGRAM_ANIMELIST_THREAD_ID`, which is optional in the config
+///    struct but mandatory for the AniList notification flow.
+/// 3. Open the PostgreSQL pool.
+/// 4. Create a single shared [`HttpClient`] (wrapped in [`Arc`]) reused by the
+///    AniList and Telegram clients, so both share one connection pool.
+/// 5. Build services, repositories, the [`TelegramWorker`] and the
+///    [`ApplicationRunner`], then run it.
+///
+/// # Errors
+///
+/// Returns an error if a required environment variable is missing or invalid,
+/// or if the database connection cannot be established. After startup the
+/// runner loops forever, so this function does not return under normal
+/// operation.
+///
+/// Database migrations are **not** applied here; they must be run beforehand
+/// (for example with `sqlx migrate run`).
 pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let config = Config::load()?;
     let animelist_thread_id =

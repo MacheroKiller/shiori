@@ -1,3 +1,9 @@
+//! Queue operations on the `notifications` table.
+//!
+//! The table works as a durable queue (transactional outbox). Producers
+//! enqueue inside their own transaction; the worker claims, delivers and
+//! updates rows. See `models::notification` for the state diagram.
+
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::models::{
@@ -5,6 +11,7 @@ use crate::models::{
     release_event::ReleaseEvent,
 };
 
+/// Raw `notifications` row; converted into [`Notification`] with `TryFrom`.
 #[derive(Debug, sqlx::FromRow)]
 struct StoredNotification {
     id: i64,
@@ -19,16 +26,27 @@ struct StoredNotification {
     locked_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Repository for the notification queue.
+///
+/// Cheap to clone: it only holds a [`PgPool`] handle. One clone is used by
+/// `ReleaseRepository` (producer) and another by `TelegramWorker` (consumer).
 #[derive(Clone)]
 pub struct NotificationRepository {
     pool: PgPool,
 }
 
 impl NotificationRepository {
+    /// Creates the repository.
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
 
+    /// Inserts `event` as a `Pending` notification using the caller's
+    /// transaction, so it is only visible if that transaction commits.
+    ///
+    /// # Errors
+    ///
+    /// Serialization or database error.
     pub async fn enqueue_in_transaction(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
@@ -59,6 +77,17 @@ impl NotificationRepository {
 
         Ok(())
     }
+    /// Atomically moves up to `limit` due `Pending` notifications to
+    /// `Processing` and returns them.
+    ///
+    /// Rows are ordered by `next_attempt_at`, then `created_at`.
+    /// `FOR UPDATE SKIP LOCKED` lets concurrent workers claim disjoint sets
+    /// without blocking each other.
+    ///
+    /// # Errors
+    ///
+    /// Database error, or [`NotificationRepositoryError::InvalidStatus`] if a
+    /// row has an unknown status.
     pub async fn claim_pending(
         &self,
         limit: i64,
@@ -105,6 +134,8 @@ impl NotificationRepository {
 
         Ok(notifications)
     }
+    /// Marks a notification as `Sent`, sets `sent_at` and clears the lock and
+    /// last error.
     pub async fn mark_as_sent(
         &self,
         notification_id: i64,
@@ -127,6 +158,8 @@ impl NotificationRepository {
         Ok(())
     }
 
+    /// Returns a notification to `Pending`, increments `attempts` and delays
+    /// it by `retry_after` seconds, recording `error`.
     pub async fn schedule_retry(
         &self,
         notification_id: i64,
@@ -154,6 +187,8 @@ impl NotificationRepository {
         Ok(())
     }
 
+    /// Marks a notification as permanently `Failed`, increments `attempts`
+    /// and records `error`.
     pub async fn mark_as_failed(
         &self,
         notification_id: i64,
@@ -178,6 +213,11 @@ impl NotificationRepository {
         Ok(())
     }
 
+    /// Returns to `Pending` every notification that has been `Processing`
+    /// for more than `timeout_minutes` (or has no `locked_at`).
+    ///
+    /// Covers workers that crashed or were stopped mid-delivery. `attempts`
+    /// is not incremented. Returns the number of recovered rows.
     pub async fn recover_abandoned(
         &self,
         timeout_minutes: i64,
@@ -224,10 +264,14 @@ impl TryFrom<StoredNotification> for Notification {
     }
 }
 
+/// Errors returned by [`NotificationRepository`].
 #[derive(Debug)]
 pub enum NotificationRepositoryError {
+    /// The event could not be serialized to JSON.
     Serialization(serde_json::Error),
+    /// SQL or connection error.
     Database(sqlx::Error),
+    /// A row contains a status not known by [`NotificationStatus`].
     InvalidStatus(String),
 }
 
