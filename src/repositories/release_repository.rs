@@ -1,18 +1,26 @@
 //! Persistence and change detection for releases.
 //!
 //! [`ReleaseRepository::sync_many`] is the core of the synchronization: for
-//! each incoming release it assigns a season, compares it with the stored
-//! version, writes the differences to `release_history`, upserts the row in
-//! `releases` and enqueues a notification event — all inside one
+//! each incoming release it assigns its season of origin, compares it with
+//! the stored version, writes the differences to `release_history`, upserts
+//! the row in `releases` and enqueues notification events — all inside one
 //! transaction (transactional outbox pattern).
+//!
+//! Season of origin rules:
+//! - It is derived from the complete release date with Shiori's calendar.
+//! - Without a complete date, a release gets no season.
+//! - While the stored release is `NOT_YET_RELEASED`, a date change moves it
+//!   to the new season (a delay before the premiere is not a new origin).
+//! - Once the stored release has started (any other status), its season is
+//!   fixed: later date corrections are recorded but never move it.
 
 use sqlx::PgPool;
 
 use crate::{
     models::{
-        release::Release,
+        release::{Release, ReleaseSource, STATUS_CANCELLED, STATUS_FINISHED},
         release_event::{ReleaseChange, ReleaseEvent},
-        season::Season,
+        season::{Season, SeasonTrackingStatus},
         sync_result::SyncResult,
     },
     repositories::{
@@ -21,6 +29,10 @@ use crate::{
 };
 
 use chrono::NaiveDate;
+
+/// `field_changed` value of the last-aired-episode change. It is recorded in
+/// `release_history` but notified as an `EpisodeAired` event.
+const AIRED_EPISODES_FIELD: &str = "aired_episodes";
 
 /// A release row as stored in the database, joined with its season.
 ///
@@ -43,6 +55,8 @@ pub struct StoredRelease {
     pub status: String,
     /// Stored episode count.
     pub episodes: Option<i32>,
+    /// Stored last aired episode.
+    pub aired_episodes: Option<i32>,
     /// Stored episode duration in minutes.
     pub duration: Option<i32>,
     /// `releases.season_id`.
@@ -81,7 +95,8 @@ impl ReleaseRepository {
     /// [`ReleaseChange`] per differing field.
     ///
     /// Compared fields: `title`, `description`, `genres`, `image_url`,
-    /// `release_date`, `status`, `episodes`, `duration` and `season`.
+    /// `release_date`, `status`, `episodes`, `aired_episodes`, `duration` and
+    /// `season`.
     ///
     /// - `release_date`: only a complete incoming date counts; an incomplete
     ///   date is treated as `None`.
@@ -169,6 +184,17 @@ impl ReleaseRepository {
             });
         }
 
+        // Aired episodes
+        let new_aired_episodes = incoming.aired_episodes.map(|value| value as i32);
+
+        if stored.aired_episodes != new_aired_episodes {
+            changes.push(ReleaseChange {
+                field_changed: AIRED_EPISODES_FIELD.to_string(),
+                old_value: stored.aired_episodes.map(|value| value.to_string()),
+                new_value: new_aired_episodes.map(|value| value.to_string()),
+            });
+        }
+
         // Duration
         let new_duration = incoming.duration.map(|value| value as i32);
 
@@ -206,12 +232,18 @@ impl ReleaseRepository {
     /// For each release:
     /// 1. Looks up the stored row by `(external_id, source)` and locks it
     ///    (`FOR UPDATE OF r`).
-    /// 2. If the release date is complete, gets or creates its [`Season`];
-    ///    otherwise keeps the previously stored season.
-    /// 3. **Existing release:** detects changes, inserts them into
-    ///    `release_history`, updates the row, and enqueues a
-    ///    `ReleaseUpdated` event if anything changed.
-    /// 4. **New release:** inserts the row and enqueues a `NewRelease` event.
+    /// 2. Resolves the season of origin (see the module rules): fixed if the
+    ///    stored release has started; otherwise from the complete release
+    ///    date (getting or creating the [`Season`]), or the stored one if the
+    ///    date is incomplete.
+    /// 3. An unknown incoming `aired_episodes` keeps the stored value.
+    /// 4. **Existing release:** detects changes, inserts them into
+    ///    `release_history` and updates the row. Then enqueues a
+    ///    `ReleaseUpdated` event with every change except `aired_episodes`
+    ///    (if any), and an `EpisodeAired` event if the last aired episode
+    ///    went up from a known value. `EpisodeAired` is deduplicated by
+    ///    `notifications.dedup_key`.
+    /// 5. **New release:** inserts the row and enqueues a `NewRelease` event.
     ///
     /// The transaction is committed only after the whole batch succeeds.
     ///
@@ -247,6 +279,7 @@ impl ReleaseRepository {
     r.release_date,
     r.status,
     r.episodes,
+    r.aired_episodes,
     r.duration,
     r.season_id,
     s.name AS season_name,
@@ -263,10 +296,17 @@ FOR UPDATE OF r
             .fetch_optional(&mut *transaction)
             .await?;
 
-            // Determine the season based on the release date
+            // Resolve the season of origin
             let mut assigned_season: Option<Season> = None;
 
-            if let Some(release_date) = release_date {
+            let origin_fixed = existing_release.as_ref().is_some_and(|existing| {
+                existing.season_id.is_some() && Release::has_started(&existing.status)
+            });
+
+            if origin_fixed {
+                // The release has started: its season of origin never changes
+                release.season_id = existing_release.as_ref().and_then(|e| e.season_id);
+            } else if let Some(release_date) = release_date {
                 let season = Season::from_date(release_date);
 
                 let persisted_season = self
@@ -279,6 +319,14 @@ FOR UPDATE OF r
             } else if let Some(existing_release) = &existing_release {
                 // Preserve the previous season when the release date is incomplete
                 release.season_id = existing_release.season_id;
+            }
+
+            // Unknown aired episodes (e.g. on hiatus) keep the stored value
+            if release.aired_episodes.is_none() {
+                release.aired_episodes = existing_release
+                    .as_ref()
+                    .and_then(|existing| existing.aired_episodes)
+                    .and_then(|value| u32::try_from(value).ok());
             }
 
             match existing_release {
@@ -324,8 +372,9 @@ FOR UPDATE OF r
                         episodes = $7,
                         duration = $8,
                         last_provider_update = $9,
-                        season_id = $10
-                    WHERE id = $11
+                        season_id = $10,
+                        aired_episodes = $11
+                    WHERE id = $12
                     "#,
                     )
                     .bind(&release.title)
@@ -338,21 +387,65 @@ FOR UPDATE OF r
                     .bind(release.duration.map(|value| value as i32))
                     .bind(release.last_provider_update.map(|value| value as i64))
                     .bind(release.season_id)
+                    .bind(release.aired_episodes.map(|value| value as i32))
                     .bind(existing_release.id)
                     .execute(&mut *transaction)
                     .await?;
 
                     if release_changes.is_empty() {
                         sync_result.summary.unchanged += 1;
-                    } else {
-                        let event = ReleaseEvent::ReleaseUpdated {
-                            release,
-                            changes: release_changes,
-                        };
+                        continue;
+                    }
 
-                        self.notification_repository
+                    sync_result.summary.updated += 1;
+
+                    let mut events = Vec::new();
+
+                    // Episode progress: only an increase from a known value
+                    let previous_episode = existing_release
+                        .aired_episodes
+                        .and_then(|value| u32::try_from(value).ok());
+
+                    if let (Some(previous_episode), Some(episode)) =
+                        (previous_episode, release.aired_episodes)
+                        && episode > previous_episode
+                    {
+                        events.push(ReleaseEvent::EpisodeAired {
+                            release: release.clone(),
+                            previous_episode,
+                            episode,
+                        });
+                    }
+
+                    // Every other change
+                    let other_changes: Vec<ReleaseChange> = release_changes
+                        .into_iter()
+                        .filter(|change| change.field_changed != AIRED_EPISODES_FIELD)
+                        .collect();
+
+                    if !other_changes.is_empty() {
+                        events.insert(
+                            0,
+                            ReleaseEvent::ReleaseUpdated {
+                                release,
+                                changes: other_changes,
+                            },
+                        );
+                    }
+
+                    for event in events {
+                        let enqueued = self
+                            .notification_repository
                             .enqueue_in_transaction(&mut transaction, &event)
                             .await?;
+
+                        if !enqueued {
+                            continue;
+                        }
+
+                        if matches!(event, ReleaseEvent::EpisodeAired { .. }) {
+                            sync_result.summary.episodes_aired += 1;
+                        }
 
                         sync_result.events.push(event);
                     }
@@ -374,9 +467,10 @@ FOR UPDATE OF r
                         episodes,
                         duration,
                         last_provider_update,
-                        season_id
+                        season_id,
+                        aired_episodes
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                     RETURNING id
                     "#,
                     )
@@ -392,6 +486,7 @@ FOR UPDATE OF r
                     .bind(release.duration.map(|value| value as i32))
                     .bind(release.last_provider_update.map(|value| value as i64))
                     .bind(release.season_id)
+                    .bind(release.aired_episodes.map(|value| value as i32))
                     .fetch_one(&mut *transaction)
                     .await?;
 
@@ -413,10 +508,54 @@ FOR UPDATE OF r
 
         Ok(sync_result)
     }
+
+    /// Returns the provider IDs of the stored releases of `source` that must
+    /// be tracked:
+    ///
+    /// - their season of origin has started tracking (`Active` or
+    ///   `Completed`): nothing is tracked while a season is only `Scheduled`
+    ///   or `Prepared`;
+    /// - their status is not terminal (`FINISHED` or `CANCELLED`), so an
+    ///   unfinished release keeps being tracked after its season ends.
+    ///
+    /// Releases without a season (no complete date) are never tracked.
+    ///
+    /// # Errors
+    ///
+    /// Database error.
+    pub async fn find_tracked_external_ids(
+        &self,
+        source: ReleaseSource,
+    ) -> Result<Vec<u32>, sqlx::Error> {
+        let ids = sqlx::query_scalar::<_, i64>(
+            r#"
+    SELECT r.external_id
+    FROM releases r
+    JOIN seasons s ON s.id = r.season_id
+    WHERE r.source = $1
+      AND r.status NOT IN ($2, $3)
+      AND s.tracking_status IN ($4, $5)
+    ORDER BY r.external_id
+    "#,
+        )
+        .bind(format!("{:?}", source))
+        .bind(STATUS_FINISHED)
+        .bind(STATUS_CANCELLED)
+        .bind(SeasonTrackingStatus::Active.as_str())
+        .bind(SeasonTrackingStatus::Completed.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| u32::try_from(id).ok())
+            .collect())
+    }
     /// Looks up a release by provider ID and source name (e.g. `"AniList"`),
     /// without locking.
     ///
     /// Not used by the application yet.
+    #[expect(dead_code, reason = "planned lookup by provider ID")]
     pub async fn find_by_external_id(
         &self,
         external_id: i64,
@@ -433,6 +572,7 @@ FOR UPDATE OF r
         r.release_date,
         r.status,
         r.episodes,
+        r.aired_episodes,
         r.duration,
         r.season_id,
         s.name AS season_name,

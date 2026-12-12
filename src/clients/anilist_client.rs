@@ -73,7 +73,9 @@ impl std::fmt::Display for AniListError {
         match self {
             AniListError::Http(error) => write!(f, "HTTP error: {}", error),
             AniListError::GraphQL(errors) => {
-                write!(f, "GraphQL errors: {:?}", errors)
+                let messages: Vec<&str> =
+                    errors.iter().map(|error| error.message.as_str()).collect();
+                write!(f, "GraphQL errors: {}", messages.join("; "))
             }
             AniListError::MissingData => write!(f, "AniList returned no data"),
         }

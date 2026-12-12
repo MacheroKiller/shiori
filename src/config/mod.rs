@@ -37,11 +37,12 @@ pub struct TelegramConfig {
 /// destination chat. `None` means the topic is not configured.
 pub struct TelegramTopics {
     /// AniList notification topic ID.
-    pub animelist: Option<u64>,
+    pub animelist: Option<i64>,
     /// TMDB notification topic ID.
     ///
     /// Reserved for the planned TMDB provider; always `None` for now.
-    pub tmdb: Option<u64>,
+    #[expect(dead_code, reason = "reserved for the planned TMDB provider")]
+    pub tmdb: Option<i64>,
 }
 
 /// Errors produced while loading configuration.
@@ -64,7 +65,7 @@ impl Config {
     /// - [`ConfigError::MissingVariable`] if `DATABASE_URL`,
     ///   `TELEGRAM_BOT_TOKEN` or `TELEGRAM_CHAT_ID` is missing.
     /// - [`ConfigError::InvalidValue`] if `TELEGRAM_ANIMELIST_THREAD_ID` is
-    ///   set but is not a valid `u64`.
+    ///   set but is not a valid `i64`.
     pub fn load() -> Result<Self, ConfigError> {
         dotenvy::dotenv().ok();
 
@@ -75,7 +76,7 @@ impl Config {
         let telegram_animelist_thread_id = dotenvy::var("TELEGRAM_ANIMELIST_THREAD_ID")
             .ok()
             .map(|value| {
-                value.parse::<u64>().map_err(|_| {
+                value.parse::<i64>().map_err(|_| {
                     ConfigError::InvalidValue("TELEGRAM_ANIMELIST_THREAD_ID".to_string())
                 })
             })

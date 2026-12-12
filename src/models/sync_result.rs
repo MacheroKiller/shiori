@@ -10,6 +10,6 @@ use crate::models::{release_event::ReleaseEvent, sync_summary::SyncSummary};
 pub struct SyncResult {
     /// Counters by outcome.
     pub summary: SyncSummary,
-    /// Events generated (new and updated releases).
+    /// Events enqueued (new releases, updates and aired episodes).
     pub events: Vec<ReleaseEvent>,
 }

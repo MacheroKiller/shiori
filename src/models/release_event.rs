@@ -14,12 +14,66 @@ pub enum ReleaseEvent {
     NewRelease(Release),
 
     /// The release already existed and at least one tracked field changed.
+    ///
+    /// Never carries the `aired_episodes` change: that one produces an
+    /// [`ReleaseEvent::EpisodeAired`] instead (or nothing, see below).
     ReleaseUpdated {
         /// Release with its new values.
         release: Release,
         /// List of field-level changes.
         changes: Vec<ReleaseChange>,
     },
+
+    /// The last aired episode of a tracked release went up.
+    ///
+    /// Only emitted when both the stored and the incoming value are known
+    /// and the incoming one is higher. A first known value or a decrease
+    /// (provider correction) is only recorded in `release_history`.
+    EpisodeAired {
+        /// Release with its new values.
+        release: Release,
+        /// Last aired episode before this synchronization.
+        previous_episode: u32,
+        /// Last aired episode now. Several episodes may have aired at once.
+        episode: u32,
+    },
+}
+
+impl ReleaseEvent {
+    /// The release the event is about.
+    pub fn release(&self) -> &Release {
+        match self {
+            Self::NewRelease(release) => release,
+            Self::ReleaseUpdated { release, .. } => release,
+            Self::EpisodeAired { release, .. } => release,
+        }
+    }
+
+    /// Value stored in `notifications.event_type`.
+    pub fn event_type(&self) -> &'static str {
+        match self {
+            Self::NewRelease(_) => "NewRelease",
+            Self::ReleaseUpdated { .. } => "ReleaseUpdated",
+            Self::EpisodeAired { .. } => "EpisodeAired",
+        }
+    }
+
+    /// Idempotency key stored in `notifications.dedup_key`.
+    ///
+    /// `EpisodeAired` uses `episode:<source>:<external_id>:<episode>`, so an
+    /// episode is enqueued at most once even if the provider lowers and
+    /// raises the count again. Other events return `None` (no deduplication).
+    pub fn dedup_key(&self) -> Option<String> {
+        match self {
+            Self::EpisodeAired {
+                release, episode, ..
+            } => Some(format!(
+                "episode:{:?}:{}:{}",
+                release.source, release.external_id, episode
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// A change in a single field, also recorded in `release_history`.

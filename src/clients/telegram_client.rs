@@ -1,4 +1,5 @@
-//! Client for the Telegram Bot API (`sendMessage` and `sendPhoto`).
+//! Client for the Telegram Bot API (`sendMessage`, `sendPhoto`,
+//! `createForumTopic` and `closeForumTopic`).
 //!
 //! The client classifies failures into [`TelegramError`] variants so the
 //! notification worker can decide whether to retry (rate limit, network,
@@ -6,9 +7,16 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned, de::IgnoredAny};
 
 use crate::clients::http_client::HttpClient;
+
+/// Base URL of the Telegram Bot API, up to and including the `bot` prefix.
+///
+/// Method URLs are built as `{TELEGRAM_URL}{token}/{method}`. Because the
+/// token is part of the URL, transport errors are stripped of it when they
+/// are converted into [`TelegramError::Http`].
+const TELEGRAM_URL: &str = "https://api.telegram.org/bot";
 
 /// Telegram Bot API client bound to a single bot token.
 pub struct TelegramClient {
@@ -30,13 +38,11 @@ impl TelegramClient {
     /// # Errors
     ///
     /// See [`TelegramError`].
-    pub async fn send_message(
-        &self,
-        request: SendMessageRequest,
-    ) -> Result<TelegramResponse<TelegramMessage>, TelegramError> {
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+    pub async fn send_message(&self, request: SendMessageRequest) -> Result<(), TelegramError> {
+        self.send_request::<IgnoredAny, _>("sendMessage", &request)
+            .await?;
 
-        self.send_request(&url, &request).await
+        Ok(())
     }
 
     /// Sends a photo by URL with a caption (`sendPhoto`).
@@ -46,32 +52,63 @@ impl TelegramClient {
     /// # Errors
     ///
     /// See [`TelegramError`].
-    pub async fn send_photo(
-        &self,
-        request: SendPhotoRequest,
-    ) -> Result<TelegramResponse<TelegramMessage>, TelegramError> {
-        let url = format!("https://api.telegram.org/bot{}/sendPhoto", self.bot_token);
+    pub async fn send_photo(&self, request: SendPhotoRequest) -> Result<(), TelegramError> {
+        self.send_request::<IgnoredAny, _>("sendPhoto", &request)
+            .await?;
 
-        self.send_request(&url, &request).await
+        Ok(())
     }
 
-    /// Posts `body` to `url` and interprets the Telegram response envelope.
+    /// Creates a forum topic in a supergroup (`createForumTopic`) and returns
+    /// it.
+    ///
+    /// The bot must be an administrator with the `can_manage_topics` right.
+    ///
+    /// # Errors
+    ///
+    /// See [`TelegramError`].
+    pub async fn create_forum_topic(
+        &self,
+        request: CreateForumTopicRequest,
+    ) -> Result<ForumTopic, TelegramError> {
+        self.send_request("createForumTopic", &request).await
+    }
+
+    /// Closes a forum topic (`closeForumTopic`): from then on only
+    /// administrators with the `can_manage_topics` right can post in it.
+    ///
+    /// # Errors
+    ///
+    /// See [`TelegramError`]. Closing an already closed topic is reported by
+    /// Telegram as an error (`TOPIC_NOT_MODIFIED`).
+    pub async fn close_forum_topic(
+        &self,
+        request: CloseForumTopicRequest,
+    ) -> Result<(), TelegramError> {
+        self.send_request::<IgnoredAny, _>("closeForumTopic", &request)
+            .await?;
+
+        Ok(())
+    }
+
+    /// Posts `body` to the Bot API `method` and returns the `result` of the
+    /// Telegram response envelope.
+    ///
+    /// Callers that do not need the result use [`IgnoredAny`] as `T`.
     ///
     /// Evaluation order:
     /// 1. Body that is not a valid Telegram envelope → [`TelegramError::InvalidResponse`].
     /// 2. `ok == false` → [`TelegramError::TelegramApi`] (includes `retry_after`
     ///    for HTTP 429).
     /// 3. Non-2xx status with `ok == true` → [`TelegramError::HttpStatus`].
-    async fn send_request<T, B>(
-        &self,
-        url: &str,
-        body: &B,
-    ) -> Result<TelegramResponse<T>, TelegramError>
+    /// 4. `ok == true` without `result` → [`TelegramError::InvalidResponse`].
+    async fn send_request<T, B>(&self, method: &str, body: &B) -> Result<T, TelegramError>
     where
         T: DeserializeOwned,
         B: Serialize + ?Sized,
     {
-        let response = self.http_client.post_raw(url, body).await?;
+        let url = format!("{}{}/{}", TELEGRAM_URL, self.bot_token, method);
+        let response = self.http_client.post_raw(&url, body).await?;
         let status = response.status();
         let body = response.text().await?;
 
@@ -100,7 +137,12 @@ impl TelegramClient {
             });
         }
 
-        Ok(telegram_response)
+        telegram_response
+            .result
+            .ok_or(TelegramError::InvalidResponse {
+                status: status.as_u16(),
+                body,
+            })
     }
 }
 
@@ -111,7 +153,7 @@ pub struct SendMessageRequest {
     pub chat_id: String,
     /// Forum topic ID. Omitted from the JSON when `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub message_thread_id: Option<u64>,
+    pub message_thread_id: Option<i64>,
     /// Message text (max 4096 characters after entity parsing).
     pub text: String,
     /// Formatting mode, e.g. `"HTML"`. Omitted when `None`.
@@ -126,7 +168,7 @@ pub struct SendPhotoRequest {
     pub chat_id: String,
     /// Forum topic ID. Omitted from the JSON when `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub message_thread_id: Option<u64>,
+    pub message_thread_id: Option<i64>,
     /// Public URL of the image (or a Telegram `file_id`).
     pub photo: String,
     /// Photo caption (max 1024 characters after entity parsing).
@@ -136,43 +178,52 @@ pub struct SendPhotoRequest {
     pub parse_mode: Option<String>,
 }
 
+/// Body of a `createForumTopic` request.
+#[derive(Debug, Serialize)]
+pub struct CreateForumTopicRequest {
+    /// Supergroup chat ID.
+    pub chat_id: String,
+    /// Topic name (1-128 characters).
+    pub name: String,
+}
+
+/// Body of a `closeForumTopic` request.
+#[derive(Debug, Serialize)]
+pub struct CloseForumTopicRequest {
+    /// Supergroup chat ID.
+    pub chat_id: String,
+    /// ID of the topic to close.
+    pub message_thread_id: i64,
+}
+
+/// Subset of the Telegram `ForumTopic` object returned by
+/// `createForumTopic`.
+#[derive(Debug, Deserialize)]
+pub struct ForumTopic {
+    /// ID of the topic, used as `message_thread_id` when sending.
+    pub message_thread_id: i64,
+}
+
 /// Standard Telegram Bot API response envelope.
 #[derive(Debug, Deserialize)]
-pub struct TelegramResponse<T> {
+struct TelegramResponse<T> {
     /// `true` when the request succeeded.
-    pub ok: bool,
+    ok: bool,
     /// Method result when `ok` is `true`.
-    pub result: Option<T>,
+    result: Option<T>,
     /// Human-readable error description when `ok` is `false`.
-    pub description: Option<String>,
+    description: Option<String>,
     /// Error code (mirrors the HTTP status) when `ok` is `false`.
-    pub error_code: Option<u16>,
+    error_code: Option<u16>,
     /// Extra error information, such as `retry_after`.
-    pub parameters: Option<TelegramResponseParameters>,
+    parameters: Option<TelegramResponseParameters>,
 }
 
 /// Additional parameters Telegram attaches to some errors.
 #[derive(Debug, Deserialize)]
-pub struct TelegramResponseParameters {
+struct TelegramResponseParameters {
     /// Seconds to wait before retrying, sent with HTTP 429 (flood control).
-    pub retry_after: Option<u64>,
-}
-
-/// Subset of the Telegram `Message` object returned after sending.
-///
-/// Currently deserialized but not used by the application.
-#[derive(Debug, Deserialize)]
-pub struct TelegramMessage {
-    message_id: u64,
-    text: Option<String>,
-    chat: TelegramChat,
-    caption: Option<String>,
-}
-
-/// Subset of the Telegram `Chat` object.
-#[derive(Debug, Deserialize)]
-pub struct TelegramChat {
-    id: i64,
+    retry_after: Option<u64>,
 }
 
 /// Errors returned by [`TelegramClient`].
@@ -207,18 +258,29 @@ pub enum TelegramError {
 }
 
 impl TelegramError {
-    /// Returns the `retry_after` delay in seconds, if Telegram provided one.
-    pub fn retry_after(&self) -> Option<u64> {
+    /// Returns `true` when Telegram rejected the message because its forum
+    /// topic does not exist (for example, it was deleted by hand).
+    ///
+    /// Telegram reports it as HTTP 400 with the description
+    /// `Bad Request: message thread not found`; the match is on that text
+    /// because the Bot API has no dedicated error code for it.
+    pub fn is_topic_not_found(&self) -> bool {
         match self {
-            Self::TelegramApi { retry_after, .. } => *retry_after,
-            _ => None,
+            Self::TelegramApi {
+                error_code: Some(400),
+                description,
+                ..
+            } => description
+                .to_lowercase()
+                .contains("message thread not found"),
+            _ => false,
         }
     }
 }
 
 impl From<reqwest::Error> for TelegramError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Http(error)
+        Self::Http(error.without_url())
     }
 }
 

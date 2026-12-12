@@ -10,8 +10,24 @@
 //! | Summer | Jul-Sep  | 07-01  | 09-30  |
 //! | Autumn | Oct-Dec  | 10-01  | 12-31  |
 //!
-//! Each season has an activation date 15 days before it starts, intended for
-//! preparing seasonal tracking ahead of time.
+//! Each season has an activation date 15 days before it starts. Tracking
+//! lifecycle (see `services::season_tracking_service`):
+//!
+//! ```text
+//! Scheduled ──activation_date──► Prepared ──start_date──► Active ──after end_date──► Completed
+//! ```
+//!
+//! A step can be skipped when the dates have already passed (e.g. a season
+//! first created after its start goes straight to `Active`).
+//!
+//! - **Prepared:** the fixed Telegram topic of the season name (e.g.
+//!   `🍂 Autumn`, reused every year) is created if it does not exist yet.
+//!   Releases are not tracked yet.
+//! - **Active:** the bot posts `STARTING AUTUMN <year>` in the topic, and
+//!   releases of the season are tracked (queried by ID on every
+//!   synchronization) until they reach a terminal status.
+//! - **Completed:** the season is over, but its unfinished releases keep
+//!   being tracked: a release never changes its season of origin.
 
 use chrono::{Datelike, Duration, NaiveDate};
 
@@ -48,18 +64,64 @@ pub enum SeasonName {
     Autumn,
 }
 
-/// Lifecycle of seasonal tracking.
-///
-/// Only `Scheduled` is assigned for now; the transitions to `Active` and
-/// `Completed` are part of the seasonal organization roadmap.
+/// Lifecycle of seasonal tracking. Stored as text in
+/// `seasons.tracking_status` (see [`SeasonTrackingStatus::as_str`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeasonTrackingStatus {
-    /// Created, not yet started.
+    /// Created; its activation date has not been reached.
     Scheduled,
-    /// Currently being tracked.
+    /// Activation date reached, start date not yet: its Telegram topic exists
+    /// but releases are not tracked yet.
+    Prepared,
+    /// Between its start and end dates: its releases are tracked.
     Active,
-    /// Finished.
+    /// Finished: its end date has passed.
     Completed,
+}
+
+impl SeasonName {
+    /// Database representation; must match the `chk_seasons_name` constraint.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Winter => "Winter",
+            Self::Spring => "Spring",
+            Self::Summer => "Summer",
+            Self::Autumn => "Autumn",
+        }
+    }
+}
+
+impl SeasonTrackingStatus {
+    /// Database representation; must match the `chk_seasons_tracking_status`
+    /// constraint.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Scheduled => "Scheduled",
+            Self::Prepared => "Prepared",
+            Self::Active => "Active",
+            Self::Completed => "Completed",
+        }
+    }
+}
+
+/// Emoji shown with a season name (`seasons.name`); empty for an unknown
+/// name.
+pub fn season_emoji(name: &str) -> &'static str {
+    match name {
+        "Winter" => "❄️",
+        "Spring" => "🌸",
+        "Summer" => "☀️",
+        "Autumn" => "🍂",
+        _ => "",
+    }
+}
+
+/// Builds the name of the fixed Telegram topic of a season name, e.g.
+/// `❄️ Winter`. The same topic is reused every year.
+pub fn topic_name(name: &str) -> String {
+    format!("{} {}", season_emoji(name), name)
+        .trim_start()
+        .to_string()
 }
 
 impl Season {
@@ -75,10 +137,10 @@ impl Season {
     pub fn from_date(date: NaiveDate) -> Self {
         let year = date.year();
         let season_name = match date.month() {
-            1 | 2 | 3 => SeasonName::Winter,
-            4 | 5 | 6 => SeasonName::Spring,
-            7 | 8 | 9 => SeasonName::Summer,
-            10 | 11 | 12 => SeasonName::Autumn,
+            1..=3 => SeasonName::Winter,
+            4..=6 => SeasonName::Spring,
+            7..=9 => SeasonName::Summer,
+            10..=12 => SeasonName::Autumn,
             _ => unreachable!("Invalid month"),
         };
 

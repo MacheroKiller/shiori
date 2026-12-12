@@ -8,10 +8,15 @@ pub struct SyncSummary {
     /// Releases inserted for the first time.
     pub inserted: u64,
     /// Releases with at least one detected change.
-    ///
-    /// Note: `ReleaseRepository::sync_many` does not increment this counter
-    /// yet, so it always reports 0.
     pub updated: u64,
     /// Existing releases with no changes.
     pub unchanged: u64,
+    /// Stored releases requested from the provider for tracking (not
+    /// already returned by discovery).
+    pub tracked_requested: u64,
+    /// Tracked releases actually returned by the provider; fewer than
+    /// `tracked_requested` means some IDs are gone or lost their full date.
+    pub tracked_received: u64,
+    /// `EpisodeAired` events enqueued (duplicates excluded).
+    pub episodes_aired: u64,
 }

@@ -24,10 +24,15 @@ The following features are implemented in the current version:
 - **AniList integration** — retrieves anime release information through the AniList GraphQL API.
 - **Release persistence** — stores release information in PostgreSQL.
 - **Change detection and history** — compares incoming data with stored records and records detected changes.
-- **Season association** — associates releases with season records in the database.
+- **Season of origin** — assigns each release with a complete date to a season of Shiori's own calendar (Winter, Spring, Summer, Autumn). The season follows the date while the anime has not premiered and is fixed once it starts airing. Releases without a complete date get no season.
+- **Seasonal lifecycle** — each season goes `Scheduled` → `Prepared` (15 days before it starts) → `Active` (from its first day) → `Completed` (after its last day).
+- **Release tracking** — on every synchronization, stored releases whose season is `Active` or `Completed` are queried again by ID until they are `FINISHED` or `CANCELLED`, so status changes (premiere, hiatus, end) are detected even after the season ends.
+- **New episode notifications** — the last aired episode of each tracked release is stored; when it goes up, a single notification per episode is sent (deduplicated in the database).
+- **Seasonal Telegram topics** — the bot uses four fixed forum topics (`❄️ Winter`, `🌸 Spring`, `☀️ Summer`, `🍂 Autumn`), reused every year. It creates each one the first time a season with that name is prepared and closes it so only administrators can post. On the first day of each season it posts a `STARTING AUTUMN <year>` message in its topic. Releases are notified in the topic of their season of origin, and the rest go to the AniList topic. If a seasonal topic is deleted by hand, its notifications go to the AniList topic instead.
+- **Notification content** — every message carries the anime image when available. Update messages only show title, release date, status, episode count and season changes; other changes are kept in `release_history`.
 - **Notification queue** — stores notification events for processing.
 - **Telegram notifications** — sends notifications for supported release events.
-- **Periodic processing** — runs AniList synchronization every six hours and processes pending notifications every 30 seconds. Both loops begin immediately at startup.
+- **Periodic processing** — runs season tracking and AniList synchronization every six hours and processes pending notifications every 30 seconds. Both loops begin immediately at startup.
 - **Modular application structure** — separates clients, providers, repositories, services, configuration, and application orchestration.
 
 ## Planned Features and Roadmap
@@ -58,11 +63,11 @@ Shiori is actively evolving. The checklist below distinguishes future work from 
 
 ### Phase 4 — Seasonal Organization
 
-- [ ] Introduce seasonal organization for releases.
-- [ ] Support Winter, Spring, Summer, and Autumn seasons.
+- [x] Introduce seasonal organization for releases.
+- [x] Support Winter, Spring, Summer, and Autumn seasons.
 - [ ] Allow users to navigate between seasons and view their associated releases.
-- [ ] Track the current season and its relevant releases.
-- [ ] Organize Telegram notifications and chat topics according to the selected season.
+- [x] Track the current season and its relevant releases.
+- [x] Organize Telegram notifications and chat topics according to the selected season.
 
 ### Phase 5 — Telegram Improvements
 
@@ -74,10 +79,10 @@ Shiori is actively evolving. The checklist below distinguishes future work from 
 
 ### Phase 6 — Release Tracking and Status Management
 
-- [ ] Track the status of each entry.
+- [x] Track the status of each entry.
 - [ ] Add filters for Watching, Completed, Pending, On Hold, Hiatus, Dropped, and Upcoming.
 - [ ] Allow tracked content to be filtered and organized by status.
-- [ ] Explore release progress tracking, including identifying new episodes or updates.
+- [x] Explore release progress tracking, including identifying new episodes or updates.
 
 ## Technology Stack
 
@@ -108,6 +113,7 @@ Shiori is actively evolving. The checklist below distinguishes future work from 
 - An AniList API connection.
 - A Telegram bot and destination chat.
 - The Telegram topic ID used for AniList notifications.
+- The destination chat must be a forum supergroup where the bot is an administrator with the `can_manage_topics` right, so it can create and close the seasonal topics.
 
 ### Installation
 
@@ -120,7 +126,7 @@ cd shiori
 
 ### Database setup
 
-Create a PostgreSQL database and apply the SQL migration files in the `migrations/` directory before starting the application.
+Create a PostgreSQL database. The migrations in `migrations/` are embedded in the binary and applied automatically at startup.
 
 The application connects to PostgreSQL using `DATABASE_URL`.
 

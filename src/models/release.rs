@@ -2,7 +2,8 @@
 //!
 //! A [`Release`] is the common representation every provider maps into. It
 //! is also serialized into the notification payload (JSONB), so changes to
-//! its fields affect notifications already stored in the queue.
+//! its fields affect notifications already stored in the queue (new
+//! `Option` fields are safe: they deserialize as `None` when missing).
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,13 @@ pub enum ReleaseSource {
     /// AniList GraphQL API.
     AniList,
     /// The Movie Database (planned).
+    ///
+    /// The name is kept upper case because its `Debug` form is stored in
+    /// `releases.source` and must match `chk_releases_source`.
+    #[expect(
+        clippy::upper_case_acronyms,
+        reason = "Debug representation is persisted and checked by the database"
+    )]
     TMDB,
 }
 
@@ -52,12 +60,33 @@ pub struct Release {
     pub status: String,
     /// Total episodes, when announced.
     pub episodes: Option<u32>,
+    /// Number of the last aired episode, when known (`0` before the
+    /// premiere). Different from `episodes`, the announced total.
+    #[serde(default)]
+    pub aired_episodes: Option<u32>,
     /// Episode duration in minutes.
     pub duration: Option<u32>,
     /// Unix timestamp (seconds) of the last provider update.
     pub last_provider_update: Option<u64>,
-    /// Calendar season the release belongs to; set during synchronization.
+    /// Season of origin; set during synchronization.
     pub season_id: Option<i64>,
+}
+
+/// Provider status of a release that has not premiered yet.
+pub const STATUS_NOT_YET_RELEASED: &str = "NOT_YET_RELEASED";
+/// Provider status of a release that has finished airing. Together with
+/// [`STATUS_CANCELLED`], a terminal status: tracking stops.
+pub const STATUS_FINISHED: &str = "FINISHED";
+/// Provider status of a cancelled release.
+pub const STATUS_CANCELLED: &str = "CANCELLED";
+
+impl Release {
+    /// Returns `true` when a release with `status` has premiered (or ended),
+    /// i.e. it is no longer `NOT_YET_RELEASED`. From then on its season of
+    /// origin is fixed.
+    pub fn has_started(status: &str) -> bool {
+        status != STATUS_NOT_YET_RELEASED
+    }
 }
 
 impl ReleaseDate {
@@ -76,7 +105,7 @@ impl ReleaseDate {
             (Some(y), Some(m), None) => format!("{}-{:02}", y, m),
 
             (Some(y), None, None) => format!("{}", y),
-            _ => format!("No date available"),
+            _ => "No date available".to_string(),
         }
     }
 }

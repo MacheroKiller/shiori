@@ -36,34 +36,16 @@ pub struct GraphQLError {
     pub message: String,
 }
 
-/// Response wrapper for a single-`Media` query.
-///
-/// Not used by the current queries; kept for future lookups by ID.
-#[derive(Debug, Deserialize)]
-pub struct MediaResponse {
-    #[serde(rename = "Media")]
-    pub media: Media,
-}
-
 /// An AniList media entry (anime).
 #[derive(Debug, Deserialize)]
+#[serde(rename_all(deserialize = "camelCase"))]
 pub struct Media {
     /// AniList media ID; stored as `releases.external_id`.
     pub id: u32,
     /// Titles in the available languages.
     pub title: MediaTitle,
     /// Start (premiere) date; any component may be unknown.
-    #[serde(rename = "startDate")]
     pub start_date: Option<MediaDate>,
-    /// End date. Not requested by the current query.
-    #[serde(rename = "endDate")]
-    pub end_date: Option<MediaDate>,
-    /// AniList season (`WINTER`, `SPRING`, `SUMMER`, `FALL`). Not used:
-    /// Shiori computes its own calendar season from `start_date`.
-    pub season: Option<String>,
-    /// Year of the AniList season. Not used.
-    #[serde(rename = "seasonYear")]
-    pub season_year: Option<u32>,
     /// Release status, e.g. `NOT_YET_RELEASED`, `RELEASING`, `FINISHED`.
     pub status: String,
     /// Genre names.
@@ -72,20 +54,24 @@ pub struct Media {
     pub description: Option<String>,
     /// Total number of episodes, when announced.
     pub episodes: Option<u32>,
-
     /// Cover images in different sizes.
-    #[serde(rename = "coverImage")]
     pub cover_image: Option<MediaImage>,
-
     /// Wide banner image URL; preferred for Telegram photos.
-    #[serde(rename = "bannerImage")]
     pub banner_image: Option<String>,
-
     /// Unix timestamp (seconds) of the last AniList update.
-    #[serde(rename = "updatedAt")]
     pub updated_at: u64,
     /// Episode duration in minutes.
     pub duration: Option<u32>,
+    /// Next episode scheduled to air; `None` when nothing is scheduled
+    /// (finished, on hiatus, or schedule unknown).
+    pub next_airing_episode: Option<AiringSchedule>,
+}
+
+/// An entry of the AniList airing schedule.
+#[derive(Debug, Deserialize)]
+pub struct AiringSchedule {
+    /// Episode number that will air.
+    pub episode: u32,
 }
 
 /// Cover image URLs.
@@ -94,6 +80,8 @@ pub struct MediaImage {
     /// Large cover URL.
     pub large: Option<String>,
     /// Extra-large cover URL (AniList field `extraLarge`).
+
+    #[serde(rename = "extraLarge")]
     pub extra_large: Option<String>,
 }
 
@@ -104,8 +92,6 @@ pub struct MediaTitle {
     pub romaji: Option<String>,
     /// Official English title.
     pub english: Option<String>,
-    /// Title in the original language. Not used.
-    pub native: Option<String>,
 }
 
 /// A possibly incomplete date.
@@ -119,7 +105,7 @@ pub struct MediaDate {
     pub day: Option<u32>,
 }
 
-/// `data` payload of the `UPCOMING_ANIME` query.
+/// `data` payload of the `UPCOMING_ANIME` and `ANIME_BY_IDS` queries.
 #[derive(Debug, Deserialize)]
 pub struct UpcomingAnimeResponse {
     #[serde(rename = "Page")]

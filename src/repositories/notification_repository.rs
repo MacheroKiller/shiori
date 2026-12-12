@@ -6,25 +6,15 @@
 
 use sqlx::{PgPool, Postgres, Transaction};
 
-use crate::models::{
-    notification::{Notification, NotificationStatus},
-    release_event::ReleaseEvent,
-};
+use crate::models::{notification::Notification, release_event::ReleaseEvent};
 
-/// Raw `notifications` row; converted into [`Notification`] with `TryFrom`.
-#[derive(Debug, sqlx::FromRow)]
-struct StoredNotification {
-    id: i64,
-    event_type: String,
-    payload: serde_json::Value,
-    status: String,
-    attempts: i32,
-    next_attempt_at: chrono::DateTime<chrono::Utc>,
-    last_error: Option<String>,
-    created_at: chrono::DateTime<chrono::Utc>,
-    sent_at: Option<chrono::DateTime<chrono::Utc>>,
-    locked_at: Option<chrono::DateTime<chrono::Utc>>,
-}
+/// Maximum number of counted delivery attempts per notification.
+///
+/// Counted: transport errors, HTTP 5xx and recoveries from `Processing`.
+/// Not counted: HTTP 429 (rate limit). Notifications that reach this value
+/// are no longer claimed and are marked `Failed` by
+/// [`NotificationRepository::mark_exhausted_as_failed`].
+pub const MAX_ATTEMPTS: i64 = 5;
 
 /// Repository for the notification queue.
 ///
@@ -44,6 +34,13 @@ impl NotificationRepository {
     /// Inserts `event` as a `Pending` notification using the caller's
     /// transaction, so it is only visible if that transaction commits.
     ///
+    /// Events with a [`ReleaseEvent::dedup_key`] are inserted with
+    /// `ON CONFLICT (dedup_key) DO NOTHING`: if a notification with the same
+    /// key already exists (in any status), nothing is inserted.
+    ///
+    /// Returns `true` if the notification was inserted, `false` if it was
+    /// skipped as a duplicate.
+    ///
     /// # Errors
     ///
     /// Serialization or database error.
@@ -51,86 +48,82 @@ impl NotificationRepository {
         &self,
         transaction: &mut Transaction<'_, Postgres>,
         event: &ReleaseEvent,
-    ) -> Result<(), NotificationRepositoryError> {
-        let event_type = match event {
-            ReleaseEvent::NewRelease(_) => "NewRelease",
-            ReleaseEvent::ReleaseUpdated { .. } => "ReleaseUpdated",
-        };
-
+    ) -> Result<bool, NotificationRepositoryError> {
         let payload = serde_json::to_value(event)?;
 
-        sqlx::query(
+        let result = sqlx::query(
             r#"
         INSERT INTO notifications (
             event_type,
             payload,
-            status
+            status,
+            dedup_key
         )
-        VALUES ($1, $2, $3)
+        VALUES ($1, $2, 'Pending', $3)
+        ON CONFLICT (dedup_key) DO NOTHING
         "#,
         )
-        .bind(event_type)
+        .bind(event.event_type())
         .bind(payload)
-        .bind(NotificationStatus::Pending.as_str())
+        .bind(event.dedup_key())
         .execute(&mut **transaction)
         .await?;
 
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
-    /// Atomically moves up to `limit` due `Pending` notifications to
-    /// `Processing` and returns them.
+    /// Atomically moves up to `limit` due `Pending` notifications with fewer
+    /// than [`MAX_ATTEMPTS`] attempts to `Processing` and returns them.
     ///
-    /// Rows are ordered by `next_attempt_at`, then `created_at`.
+    /// Rows are claimed and returned ordered by `next_attempt_at`, then `id`.
+    /// All notifications of one synchronization share the same
+    /// `next_attempt_at` (`NOW()` is the transaction start time), so `id`,
+    /// which follows insertion order, keeps the order in which they were
+    /// enqueued. The outer `SELECT` is needed because `UPDATE ... RETURNING`
+    /// does not guarantee any row order.
     /// `FOR UPDATE SKIP LOCKED` lets concurrent workers claim disjoint sets
     /// without blocking each other.
     ///
     /// # Errors
     ///
-    /// Database error, or [`NotificationRepositoryError::InvalidStatus`] if a
-    /// row has an unknown status.
+    /// Database error.
     pub async fn claim_pending(
         &self,
         limit: i64,
     ) -> Result<Vec<Notification>, NotificationRepositoryError> {
         let mut transaction = self.pool.begin().await?;
 
-        let notifications = sqlx::query_as::<_, StoredNotification>(
+        let notifications = sqlx::query_as::<_, Notification>(
             r#"
-        UPDATE notifications
-        SET status = 'Processing',
-         locked_at = NOW()
-        WHERE id IN (
-            SELECT id
-            FROM notifications
-            WHERE status = 'Pending'
-              AND next_attempt_at <= NOW()
-            ORDER BY next_attempt_at, created_at
-            LIMIT $1
-            FOR UPDATE SKIP LOCKED
+        WITH claimed AS (
+            UPDATE notifications
+            SET status = 'Processing',
+             locked_at = NOW()
+            WHERE id IN (
+                SELECT id
+                FROM notifications
+                WHERE status = 'Pending'
+                  AND next_attempt_at <= NOW()
+                  AND attempts < $1
+                ORDER BY next_attempt_at, id
+                LIMIT $2
+                FOR UPDATE SKIP LOCKED
+            )
+            RETURNING
+                id,
+                payload,
+                next_attempt_at
         )
-        RETURNING
-            id,
-            event_type,
-            payload,
-            status,
-            attempts,
-            next_attempt_at,
-            locked_at,
-            last_error,
-            created_at,
-            sent_at
+        SELECT id, payload
+        FROM claimed
+        ORDER BY next_attempt_at, id
         "#,
         )
+        .bind(MAX_ATTEMPTS)
         .bind(limit)
         .fetch_all(&mut *transaction)
         .await?;
 
         transaction.commit().await?;
-
-        let notifications = notifications
-            .into_iter()
-            .map(Notification::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(notifications)
     }
@@ -158,8 +151,10 @@ impl NotificationRepository {
         Ok(())
     }
 
-    /// Returns a notification to `Pending`, increments `attempts` and delays
-    /// it by `retry_after` seconds, recording `error`.
+    /// Returns a notification to `Pending` after a failed attempt.
+    ///
+    /// Increments `attempts`, delays the notification by `retry_after` seconds
+    /// and records `error`. Used for transport errors and HTTP 5xx.
     pub async fn schedule_retry(
         &self,
         notification_id: i64,
@@ -172,6 +167,35 @@ impl NotificationRepository {
         SET
             status = 'Pending',
             attempts = attempts + 1,
+            next_attempt_at = NOW() + ($1 * INTERVAL '1 second'),
+            locked_at = NULL,
+            last_error = $2
+        WHERE id = $3
+        "#,
+        )
+        .bind(retry_after)
+        .bind(error)
+        .bind(notification_id)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+    /// Returns a notification to `Pending` without counting an attempt.
+    ///
+    /// Delays the notification by `retry_after` seconds and records `error`.
+    /// Used for rate limits (HTTP 429), which do not mean the message is wrong.
+    pub async fn reschedule(
+        &self,
+        notification_id: i64,
+        retry_after: i64,
+        error: &str,
+    ) -> Result<(), NotificationRepositoryError> {
+        sqlx::query(
+            r#"
+        UPDATE notifications
+        SET
+            status = 'Pending',
             next_attempt_at = NOW() + ($1 * INTERVAL '1 second'),
             locked_at = NULL,
             last_error = $2
@@ -216,8 +240,9 @@ impl NotificationRepository {
     /// Returns to `Pending` every notification that has been `Processing`
     /// for more than `timeout_minutes` (or has no `locked_at`).
     ///
-    /// Covers workers that crashed or were stopped mid-delivery. `attempts`
-    /// is not incremented. Returns the number of recovered rows.
+    /// Covers workers that crashed or were stopped mid-delivery. Each recovery
+    /// increments `attempts`, so a notification that keeps crashing the worker
+    /// eventually reaches [`MAX_ATTEMPTS`]. Returns the number of recovered rows.
     pub async fn recover_abandoned(
         &self,
         timeout_minutes: i64,
@@ -227,7 +252,8 @@ impl NotificationRepository {
         UPDATE notifications
         SET
             status = 'Pending',
-            locked_at = NULL,
+            locked_at = NULL,  
+            attempts = attempts + 1,
             next_attempt_at = NOW(),
             last_error = 'Recovered after processing timeout'
         WHERE status = 'Processing'
@@ -242,25 +268,30 @@ impl NotificationRepository {
 
         Ok(result.rows_affected())
     }
-}
 
-impl TryFrom<StoredNotification> for Notification {
-    type Error = NotificationRepositoryError;
+    /// Marks as `Failed` every `Pending` notification that has used all its
+    /// attempts (see [`MAX_ATTEMPTS`]).
+    ///
+    /// `last_error` is kept, so the cause of the final failure stays visible.
+    /// Returns the number of affected rows.
+    ///
+    /// # Errors
+    ///
+    /// Database error.
+    pub async fn mark_exhausted_as_failed(&self) -> Result<u64, NotificationRepositoryError> {
+        let result = sqlx::query(
+            r#"
+        UPDATE notifications
+        SET
+            status = 'Failed'
+        WHERE status = 'Pending' AND attempts >= $1
+          "#,
+        )
+        .bind(MAX_ATTEMPTS)
+        .execute(&self.pool)
+        .await?;
 
-    fn try_from(stored: StoredNotification) -> Result<Self, Self::Error> {
-        Ok(Self {
-            id: Some(stored.id),
-            event_type: stored.event_type,
-            payload: stored.payload,
-            status: NotificationStatus::try_from(stored.status.as_str())
-                .map_err(NotificationRepositoryError::InvalidStatus)?,
-            attempts: stored.attempts,
-            next_attempt_at: stored.next_attempt_at,
-            last_error: stored.last_error,
-            created_at: stored.created_at,
-            sent_at: stored.sent_at,
-            locked_at: stored.locked_at,
-        })
+        Ok(result.rows_affected())
     }
 }
 
@@ -271,8 +302,6 @@ pub enum NotificationRepositoryError {
     Serialization(serde_json::Error),
     /// SQL or connection error.
     Database(sqlx::Error),
-    /// A row contains a status not known by [`NotificationStatus`].
-    InvalidStatus(String),
 }
 
 impl From<serde_json::Error> for NotificationRepositoryError {
@@ -295,9 +324,6 @@ impl std::fmt::Display for NotificationRepositoryError {
             }
             Self::Database(error) => {
                 write!(f, "Notification database error: {}", error)
-            }
-            Self::InvalidStatus(status) => {
-                write!(f, "Invalid notification status: {}", status)
             }
         }
     }

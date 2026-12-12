@@ -3,7 +3,9 @@
 //! A single instance is created in `bootstrap` and shared through an `Arc`,
 //! so every API client reuses the same connection pool.
 
-use reqwest::{Client, Response};
+use std::time::Duration;
+
+use reqwest::{Client, ClientBuilder, Response};
 
 /// Shared HTTP client used by all external API clients.
 pub struct HttpClient {
@@ -11,12 +13,17 @@ pub struct HttpClient {
 }
 
 impl HttpClient {
-    /// Creates a client with reqwest's default settings.
+    ///  Creates a client with a 60-second total request timeout.
     ///
-    /// Note: the default configuration has no request timeout.
+    /// # Panics
+    ///
+    /// If the build method can't create the client.
     pub fn new() -> Self {
         Self {
-            client: Client::new(),
+            client: ClientBuilder::new()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .expect("Can't create the HttpClient"),
         }
     }
 
@@ -33,7 +40,7 @@ impl HttpClient {
     {
         let response = self.post_raw(url, body).await?.error_for_status()?;
 
-        Ok(response.json::<T>().await?)
+        response.json::<T>().await
     }
 
     /// Sends `body` as JSON to `url` and returns the raw [`Response`].
